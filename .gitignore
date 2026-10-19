@@ -25,3 +25,7 @@ Installer/
 
 # Spec file (generated)
 SimpleScreenSaver.spec
+
+*.log
+*.mp4
+*.ini

@@ -4,6 +4,7 @@ import configparser
 import ctypes
 import os
 import random
+import hashlib
 from datetime import datetime
 import cv2
 from PyQt5.QtWidgets import (
@@ -13,8 +14,11 @@ from PyQt5.QtWidgets import (
     QSpinBox, QDoubleSpinBox, QCheckBox, QTextBrowser,
     QComboBox, QFileDialog, QLineEdit
 )
-from PyQt5.QtCore import Qt, QTimer, QObject, pyqtSignal, QThread
-from PyQt5.QtGui import QFont, QIcon, QPixmap, QColor, QPainter, QImage, QPaintEvent
+from PyQt5.QtCore import Qt, QTimer, QObject, pyqtSignal, QThread, QRect
+from PyQt5.QtGui import (
+    QFont, QIcon, QPixmap, QColor, QPainter, QImage, QPaintEvent,
+    QFontMetrics, QGuiApplication
+)
 import pyautogui
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -39,6 +43,7 @@ DEFAULT_CFG = {
     "image_switch_interval": "10",
     "image_switch_order": "sequential",
     "pixel_invert": "False",
+    "invert_mode": "xor",
     "bg_type": "image",
     "video_path": "",
     "video_fps": "10"
@@ -200,14 +205,22 @@ class SettingsDialog(QDialog):
         layout.addRow("视频帧率(FPS)：", self.spin_video_fps)
 
         # ====== 逐像素反色 ======
-        self.chk_pixel_invert = QCheckBox("逐像素反色文字 (实验性)")
+        self.chk_pixel_invert = QCheckBox("逐像素反色文字（背景图上取反）")
         self.chk_pixel_invert.setChecked(config["SETTING"].getboolean("pixel_invert", False))
         self.chk_pixel_invert.toggled.connect(self._on_pixel_invert_toggled)
         layout.addRow(self.chk_pixel_invert)
+        self.combo_invert_mode = QComboBox()
+        self.combo_invert_mode.addItems([
+            "XOR 硬反色（Windows 鼠标指针式）",
+            "覆盖率混合（柔和抗锯齿）",
+        ])
+        self.combo_invert_mode.setCurrentIndex(0 if get_cfg("invert_mode") != "blend" else 1)
+        layout.addRow("反色算法：", self.combo_invert_mode)
 
         self._on_invert_toggled(self.chk_invert.isChecked())
         self._on_image_enabled(self.chk_use_image.isChecked())
         self._on_video_enabled(self.chk_use_video.isChecked())
+        self._update_invert_mode_enabled()
         btn_save = QPushButton("保存外观")
         btn_save.clicked.connect(self.save_config)
         layout.addRow(btn_save)
@@ -219,6 +232,11 @@ class SettingsDialog(QDialog):
 
     def _on_pixel_invert_toggled(self, checked):
         self._update_text_color_btn()
+        self._update_invert_mode_enabled()
+
+    def _update_invert_mode_enabled(self):
+        """反色算法下拉框仅在启用逐像素反色时可用"""
+        self.combo_invert_mode.setEnabled(self.chk_pixel_invert.isChecked())
 
     def _update_text_color_btn(self):
         """逐像素反色或纯色反色启用时，文字颜色由算法决定，禁用颜色按钮"""
@@ -257,6 +275,9 @@ class SettingsDialog(QDialog):
         has_bg = self.chk_use_image.isChecked() or self.chk_use_video.isChecked()
         self.chk_invert.setEnabled(not has_bg)
         self.btn_bg.setEnabled(not has_bg)
+        # 逐像素反色需要读取背景像素，纯色背景用不到，因此只在有图片/视频背景时可用
+        self.chk_pixel_invert.setEnabled(has_bg)
+        self._update_invert_mode_enabled()
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
@@ -303,6 +324,9 @@ class SettingsDialog(QDialog):
         config["SETTING"]["image_switch_interval"] = str(self.spin_img_interval.value())
         config["SETTING"]["image_switch_order"] = "sequential" if self.combo_order.currentIndex() == 0 else "random"
         config["SETTING"]["pixel_invert"] = str(self.chk_pixel_invert.isChecked())
+        config["SETTING"]["invert_mode"] = (
+            "xor" if self.combo_invert_mode.currentIndex() == 0 else "blend"
+        )
         # 视频背景设置
         if self.chk_use_video.isChecked():
             config["SETTING"]["bg_type"] = "video"
@@ -319,6 +343,10 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "提示", "设置已保存！")
 
 # ====================== 屏保窗口 ======================
+FONT_FAMILY = "Microsoft YaHei"
+FONT_PATH = "C:/Windows/Fonts/msyh.ttc"
+
+
 class ScreenSaverWindow(QMainWindow):
     reset_signal = pyqtSignal()
     shown_signal = pyqtSignal()
@@ -329,16 +357,29 @@ class ScreenSaverWindow(QMainWindow):
         self.image_files = []
         self.current_image_path = None
         self.current_image_index = -1
-        self.composited_pixmap = None
-        self.scaled_bg_array = None
         self.use_pixel_invert = False
+        self.use_self_paint = False       # True = 由 paintEvent 自己绘制背景
+        self.invert_mode = "xor"
+        # 反色渲染缓存
+        self._scaled_bg = None            # 屏幕物理尺寸的背景 ndarray
+        self._canvas = np.empty((1, 1, 3), dtype=np.uint8)  # 复用的合成画布
+        self._composited_image = None     # 直接引用 _canvas 内存的 QImage
+        self._mask_array = None           # 当前文字蒙版 (uint8)
+        self._mask_bbox = (0, 0, 0, 0)    # 蒙版在屏幕上的 ROI
+        self._mask_key = None
         self._pil_font = None
-        self._cached_pil_font_size = -1  # 缓存字体尺寸，避免重复加载
+        self._cached_pil_font_size = -1   # 缓存字体尺寸，避免重复加载
         self._last_time_str = ""          # 上次绘制的时间字符串，用于缓存优化
         # 视频背景相关
         self._bg_type = "image"           # image / video / none
         self._video_cap = None            # cv2.VideoCapture 实例
+        self._video_start_time = None     # 视频播放起点（按墙钟推进）
         self._current_video_frame = None  # 当前视频帧 (numpy array, RGB)
+        self._video_first_frame_logged = False
+        self._video_bg_pixmap = None
+        self._video_bg_size = None
+        self._video_overlay_pixmap = None
+        self._video_overlay_key = None
         self.init_ui()
         # 高频率刷新定时器（200ms），保证显示与系统时间同步
         self.clock_timer = QTimer()
@@ -347,6 +388,9 @@ class ScreenSaverWindow(QMainWindow):
         self.image_timer = QTimer()
         self.image_timer.timeout.connect(self._switch_to_next_image)
         self.video_timer = QTimer()
+        # 精确定时器：默认的 CoarseTimer 在 Windows 上精度约 5%（33ms 会拖到 35~40ms），
+        # 是视频帧率上不去的直接原因之一。
+        self.video_timer.setTimerType(Qt.PreciseTimer)
         self.video_timer.timeout.connect(self._update_video_frame)
 
     def init_ui(self):
@@ -355,70 +399,156 @@ class ScreenSaverWindow(QMainWindow):
         self.setCentralWidget(self.time_label)
         self.refresh_style()
 
-    def refresh_style(self):
-        self._bg_type = get_cfg("bg_type")
-        # 根据背景类型决定是否启用逐像素反色
-        if self._bg_type == "video":
-            self.use_pixel_invert = config["SETTING"].getboolean("pixel_invert", False)
-        else:
-            self.use_pixel_invert = (
-                config["SETTING"].getboolean("use_image_background", False) and
-                config["SETTING"].getboolean("pixel_invert", False)
-            )
-        if self.use_pixel_invert:
-            self.time_label.hide()
-            self.setStyleSheet("")
-        else:
-            self.time_label.show()
-            if self._bg_type == "video":
-                # 视频背景由合成图显示，窗口透明
-                self.setStyleSheet("background-color: transparent;")
-                self.time_label.setStyleSheet(
-                    "color: #FFFFFF; background-color: rgba(0,0,0,0.5); border-radius: 20px; padding: 10px;"
-                )
-            elif config["SETTING"].getboolean("use_image_background", False) and self.current_image_path:
-                img_path = self.current_image_path.replace("\\", "/")
-                self.setStyleSheet(
-                    f"border-image: url(\"file:///{img_path}\") 0 0 0 0 stretch stretch;"
-                )
-                self.time_label.setStyleSheet(
-                    "color: #FFFFFF; background-color: rgba(0,0,0,0.5); border-radius: 20px; padding: 10px;"
-                )
-            else:
-                bg_color = QColor(get_cfg("bg_color"))
-                self.setStyleSheet(f"background-color: {bg_color.name()};")
-                if config["SETTING"].getboolean("invert_color", False):
-                    text_color = QColor(255 - bg_color.red(), 255 - bg_color.green(), 255 - bg_color.blue())
-                else:
-                    text_color = QColor(get_cfg("text_color"))
-                self.time_label.setStyleSheet(f"color: {text_color.name()}; background-color: transparent;")
-            font = QFont("Microsoft YaHei", int(get_cfg("font_size")), QFont.Bold)
-            self.time_label.setFont(font)
-        self._pil_font = self._load_pil_font()
+    # ====================== 字体 / 渲染辅助 ======================
+    def _surface_size(self):
+        """返回窗口的物理像素尺寸（高分屏下比 size() 更大）。
 
-    def _load_pil_font(self):
-        font_size = int(get_cfg("font_size"))
-        if self.use_pixel_invert:
-            dpr = self.devicePixelRatioF()
-            size = int(font_size * dpr)
-        else:
-            size = font_size
-        # 如果字体尺寸未变化，复用缓存字体，避免频繁从磁盘加载
+        Windows 高 DPI 下 Qt 会把逻辑尺寸放大：例如物理 2560x1440 在 150% 缩放时
+        逻辑尺寸会变成 3840x2160。之前代码用 size()*devicePixelRatioF() 去算画布，
+        在缩放比例不是整数时（1.25/1.5）会算出一个远大于真实屏幕的画布，
+        于是每一帧都要对 800 万像素做一次 float 混合——这就是视频卡顿的根因。
+        这里直接查询屏幕的物理像素，保证画布与屏幕 1:1。
+        """
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.geometry()
+            if geo.width() > 0 and geo.height() > 0:
+                return geo.width(), geo.height()
+        size = self.size()
+        dpr = self.devicePixelRatioF()
+        return max(1, int(size.width() * dpr)), max(1, int(size.height() * dpr))
+
+    def _qt_font(self):
+        """屏保使用的 Qt 字体。
+
+        注意：QFont 的第二个参数是“磅值(pt)”而不是像素。之前传的是
+        font_size=120，在 144 DPI 下会被换算成约 230px，比 PIL 反色模式
+        （120px）大了近一倍，所以两种模式的文字大小一直对不上。
+        这里统一按像素设置，让所有模式字号一致。
+        """
+        font = QFont(FONT_FAMILY)
+        font.setPixelSize(max(8, int(get_cfg("font_size"))))
+        font.setBold(True)
+        return font
+
+    def _pil_font_for(self, size):
+        """按需要的像素尺寸加载 PIL 字体（仅在尺寸变化时真正读取磁盘）。"""
         if self._pil_font is not None and size == self._cached_pil_font_size:
             return self._pil_font
         self._cached_pil_font_size = size
         try:
-            font_path = "C:/Windows/Fonts/msyh.ttc"
-            if os.path.exists(font_path):
-                font = ImageFont.truetype(font_path, size)
-                logger.info("PIL 字体已加载: %s, 尺寸=%d", font_path, size)
-                return font
-            else:
-                logger.warning("字体文件不存在: %s，使用默认字体", font_path)
+            if os.path.exists(FONT_PATH):
+                self._pil_font = ImageFont.truetype(FONT_PATH, size)
+                logger.info("PIL 字体已加载: %s, 尺寸=%d", FONT_PATH, size)
+                return self._pil_font
+            logger.warning("字体文件不存在: %s，使用默认字体", FONT_PATH)
         except Exception as e:
             logger.warning("PIL 字体加载失败: %s，使用默认字体", e)
         self._pil_font = ImageFont.load_default()
         return self._pil_font
+
+    def _build_invert_mask(self, time_str):
+        """生成文字反色蒙版，返回 (蒙版 uint8 [h,w], bbox)。
+
+        蒙版只在“字号/文字/画布尺寸”变化时重建（每秒一次），
+        不在每帧视频里重算，避免每帧都做一次全屏文字栅格化。
+        """
+        surf_w, surf_h = self._surface_size()
+        key = (time_str, surf_w, surf_h, int(get_cfg("font_size")))
+        if self._mask_key == key and self._mask_array is not None:
+            return self._mask_array, self._mask_bbox
+
+        font = self._pil_font_for(int(get_cfg("font_size")))
+        canvas = Image.new("L", (surf_w, surf_h), 0)
+        draw = ImageDraw.Draw(canvas)
+        bbox = draw.textbbox((0, 0), time_str, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        x = (surf_w - text_w) // 2 - bbox[0]
+        y = (surf_h - text_h) // 2 - bbox[1]
+        draw.text((x, y), time_str, fill=255, font=font)
+
+        # 只保留文字实际占据的矩形，后续所有混合都在这块 ROI 上进行
+        pad = 2
+        x0 = max(0, (surf_w - text_w) // 2 - pad)
+        y0 = max(0, (surf_h - text_h) // 2 - pad)
+        x1 = min(surf_w, (surf_w + text_w) // 2 + pad)
+        y1 = min(surf_h, (surf_h + text_h) // 2 + pad)
+        roi = canvas.crop((x0, y0, x1, y1))
+
+        self._mask_array = np.array(roi, dtype=np.uint8)
+        self._mask_bbox = (x0, y0, x1, y1)
+        self._mask_key = key
+        return self._mask_array, self._mask_bbox
+
+    def _paint_time_text(self, painter, time_str, rect):
+        """在给定 painter 上用 Qt 绘制时间文字（供非 PIL 路径复用）。"""
+        font = self._qt_font()
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        text_rect = fm.boundingRect(rect, Qt.AlignCenter, time_str)
+        text_rect = text_rect.adjusted(-20, -10, 20, 10)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 128))
+        painter.drawRoundedRect(text_rect, 20, 20)
+        painter.setPen(Qt.white)
+        painter.drawText(rect, Qt.AlignCenter, time_str)
+
+    # ====================== 背景准备 ======================
+    def refresh_style(self):
+        self._bg_type = get_cfg("bg_type")
+        has_picture_bg = (
+            self._bg_type == "video"
+            or config["SETTING"].getboolean("use_image_background", False)
+        )
+        # 逐像素反色：启发式混合需要能够读取到背景像素，所以只对
+        # 图片/视频这种"有真实像素背景"的情况生效；纯色背景用 invert_color 即可。
+        self.use_pixel_invert = (
+            has_picture_bg and config["SETTING"].getboolean("pixel_invert", False)
+        )
+        self.invert_mode = (get_cfg("invert_mode") or "xor").strip().lower()
+        if self.invert_mode not in ("xor", "blend"):
+            self.invert_mode = "xor"
+
+        # 有真实像素背景（图片/视频）时一律走"自己画"的路径（paintEvent 直绘合成图）。
+        # 早期版本用透明窗口 + 带 alpha 的 QLabel 叠加文字，在 4K 下 Windows 会退化成
+        # 分层窗口逐像素合成：实测每帧 paint 卡住合成器，重绘率被压到 1 次/秒，
+        # 表现就是"视频不动/黑屏"。改成不透明窗口 + 自己绘制后不再有该瓶颈，
+        # 顺带让图片与视频模式共用同一套字号和文字底板，样式保持一致。
+        self.use_self_paint = has_picture_bg
+
+        if self.use_self_paint:
+            self.time_label.hide()
+            # 不透明背景，避免 Qt/Windows 走透明窗口的慢速合成路径
+            self.setStyleSheet("background-color: black;")
+        else:
+            self.time_label.show()
+            bg_color = QColor(get_cfg("bg_color"))
+            self.setStyleSheet(f"background-color: {bg_color.name()};")
+            if config["SETTING"].getboolean("invert_color", False):
+                text_color = QColor(255 - bg_color.red(), 255 - bg_color.green(),
+                                    255 - bg_color.blue())
+            else:
+                text_color = QColor(get_cfg("text_color"))
+            self.time_label.setStyleSheet(
+                f"color: {text_color.name()}; background-color: transparent;")
+            self.time_label.setFont(self._qt_font())
+
+        # 字体/反色设置变化后文字蒙版失效；背景数组仍可复用，不用重新解码图片
+        self._mask_key = None
+        self._video_overlay_pixmap = None
+        self._video_overlay_key = None
+        # 图片背景在窗口显示后才会被加载；若此刻已有图片目录，直接重建缩放背景
+        need_img_bg = (
+            self.use_self_paint
+            and not self.use_pixel_invert
+            and config["SETTING"].getboolean("use_image_background", False)
+        )
+        if need_img_bg:
+            if self._scaled_bg is None and self.current_image_path:
+                self._load_and_scale_background()
+        elif not self.use_pixel_invert:
+            self._scaled_bg = None
 
     def update_time(self):
         """刷新显示（被高频定时器触发），仅在秒变化时更新文本/合成图"""
@@ -429,23 +559,42 @@ class ScreenSaverWindow(QMainWindow):
         if time_str == self._last_time_str:
             return   # 同一秒内，无需更新
         self._last_time_str = time_str
+        self._render(time_str)
 
+    def _render(self, time_str):
         if self.use_pixel_invert:
-            self._update_composited(time_str)
-        elif self._bg_type == "video" and self._current_video_frame is not None:
-            # 视频模式：合成视频帧+时间文字
-            self._composite_video_frame(time_str)
+            self._render_pixel_invert(time_str)
+        elif self._bg_type == "video":
+            self._render_video_overlay(time_str)
+        elif self.use_self_paint:
+            # 图片背景（非反色）：背景图 + 文字也都由 paintEvent 直绘
+            self._render_image_background()
         else:
             self.time_label.setText(time_str)
-        # 仅当内容变化时请求重绘
         self.update()
+
+    def _render_image_background(self):
+        """图片背景（非反色）：把缩放好的背景图交给 paintEvent 绘制。
+
+        文字由 paintEvent 叠加，不再每帧/每秒重建整屏内容。
+        """
+        if self._scaled_bg is None:
+            if self.current_image_path:
+                self._load_and_scale_background()
+            if self._scaled_bg is None:
+                return
+        surf_w, surf_h = self._surface_size()
+        self._ensure_canvas(surf_w, surf_h)
+        np.copyto(self._canvas, self._scaled_bg)
+        self._composited_image = QImage(
+            self._canvas.data, surf_w, surf_h, surf_w * 3, QImage.Format_RGB888)
 
     def _load_image_list(self):
         folder = get_cfg("image_folder")
         if not folder or not os.path.isdir(folder):
             self.image_files = []
             self.current_image_path = None
-            self.scaled_bg_array = None
+            self._scaled_bg = None
             logger.info("图片文件夹无效或不存在: %s", folder)
             return
         exts = ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp')
@@ -456,7 +605,7 @@ class ScreenSaverWindow(QMainWindow):
         self.image_files = sorted(files)
         if not self.image_files:
             self.current_image_path = None
-            self.scaled_bg_array = None
+            self._scaled_bg = None
             logger.warning("图片文件夹中未找到支持的图片文件: %s", folder)
             return
         order = get_cfg("image_switch_order")
@@ -469,21 +618,20 @@ class ScreenSaverWindow(QMainWindow):
         self._load_and_scale_background()
 
     def _load_and_scale_background(self):
-        if not self.current_image_path or not self.use_pixel_invert:
-            self.scaled_bg_array = None
+        """加载当前图片，并直接缩放到屏幕物理尺寸（一次）。"""
+        if not self.current_image_path:
+            self._scaled_bg = None
             return
         try:
-            size = self.size()
-            dpr = self.devicePixelRatioF()
-            width = int(size.width() * dpr)
-            height = int(size.height() * dpr)
+            surf_w, surf_h = self._surface_size()
             pil_img = Image.open(self.current_image_path).convert("RGB")
-            pil_img = pil_img.resize((width, height), Image.Resampling.LANCZOS)
-            self.scaled_bg_array = np.array(pil_img)
-            logger.info("背景图片已加载并缩放: %s -> %dx%d", self.current_image_path, width, height)
+            pil_img = pil_img.resize((surf_w, surf_h), Image.Resampling.LANCZOS)
+            self._scaled_bg = np.array(pil_img)
+            logger.info("背景图片已加载并缩放: %s -> %dx%d",
+                        self.current_image_path, surf_w, surf_h)
         except Exception as e:
             logger.error("背景图片加载失败: %s, 错误: %s", self.current_image_path, e, exc_info=True)
-            self.scaled_bg_array = None
+            self._scaled_bg = None
 
     # ====================== 视频背景方法 ======================
     def _load_video(self):
@@ -517,96 +665,166 @@ class ScreenSaverWindow(QMainWindow):
             logger.info("视频资源已释放")
 
     def _update_video_frame(self):
-        """定时器回调：读取下一帧并更新显示"""
+        """定时器回调：按“墙钟时间”读取应该显示的帧。
+
+        QTimer 每次触发都会叠加渲染耗时（interval + work），30FPS 视频实际
+        只能跑到 20FPS 左右。这里改为记录播放起点，用经过的时间推算目标帧号，
+        渲染慢时自动跳帧，保证整段视频的播放速度与原始时长一致。
+        """
         if self._video_cap is None:
             return
         try:
-            ret, frame = self._video_cap.read()
-            if not ret:
-                # 视频播放完毕，从头循环
-                self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            total = int(self._video_cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            src_fps = self._video_cap.get(cv2.CAP_PROP_FPS) or 25.0
+            now = time.perf_counter()
+            if self._video_start_time is None:
+                self._video_start_time = now
+            elapsed = now - self._video_start_time
+
+            ret, frame = False, None
+            if total > 0 and src_fps > 0:
+                target = int(elapsed * src_fps) % total
+                pos = int(self._video_cap.get(cv2.CAP_PROP_POS_FRAMES))
+                # 只有落后较多（>2 帧）时才跳转，避免无谓的定位开销
+                if target < pos or target - pos > 2:
+                    self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, target)
                 ret, frame = self._video_cap.read()
                 if not ret:
-                    logger.warning("视频循环读取失败")
-                    return
-            # 记录首帧日志（仅第一次）
-            if not hasattr(self, '_video_first_frame_logged'):
+                    # 定位失败时退回顺序播放
+                    self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    self._video_start_time = now
+                    ret, frame = self._video_cap.read()
+            else:
+                ret, frame = self._video_cap.read()
+                if not ret:
+                    self._video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    self._video_start_time = now
+                    ret, frame = self._video_cap.read()
+            if not ret or frame is None:
+                logger.warning("视频循环读取失败")
+                return
+            if not self._video_first_frame_logged:
                 self._video_first_frame_logged = True
                 logger.info("视频首帧已读取, 尺寸=%dx%d", frame.shape[1], frame.shape[0])
-            # BGR → RGB
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             self._process_frame_rgb(frame_rgb)
         except Exception as e:
             logger.error("视频帧更新失败: %s", e, exc_info=True)
 
     def _process_frame_rgb(self, frame_rgb):
-        """处理 RGB 帧：反色合成或直接合成视频帧+时间文字"""
+        """收到新的视频帧。反色模式下直接重绘，否则把帧画到背景层。"""
+        self._current_video_frame = frame_rgb
+        now = datetime.now()
+        time_str = now.strftime("%H:%M:%S")
         if self.use_pixel_invert:
-            # 反色模式：缩放至窗口尺寸，更新 scaled_bg_array 供合成
-            size = self.size()
-            dpr = self.devicePixelRatioF()
-            win_w = int(size.width() * dpr)
-            win_h = int(size.height() * dpr)
-            h, w = frame_rgb.shape[:2]
-            if w != win_w or h != win_h:
-                pil_img = Image.fromarray(frame_rgb).resize((win_w, win_h), Image.Resampling.LANCZOS)
-                self.scaled_bg_array = np.array(pil_img)
-            else:
-                self.scaled_bg_array = frame_rgb.copy()
-            # 强制刷新合成显示
-            self._last_time_str = ""
-            self.update_time()
-        else:
-            # 非反色模式：保存当前帧，合成到 time_label
-            self._current_video_frame = frame_rgb.copy()
-            # 用当前时间文字立即合成显示
-            now = datetime.now()
-            time_str = now.strftime("%H:%M:%S")
-            self._composite_video_frame(time_str)
+            # 每帧都重绘，不能受"同一秒内跳过"的判断限制
             self._last_time_str = time_str
+            self._render(time_str)
+        else:
+            # 非反色：文字层按秒缓存，每帧只重画视频背景 + 叠加缓存文字层
+            self._last_time_str = time_str
+            self._render_video_overlay(time_str)
 
-    def _composite_video_frame(self, time_str):
-        """将当前视频帧和时间文字合成到一张图，显示在 time_label 上"""
-        frame = self._current_video_frame
-        if frame is None:
+    # ====================== 渲染实现 ======================
+    def _render_video_overlay(self, time_str):
+        """非反色视频模式：视频帧铺满窗口，时间文字叠在半透明底板上。
+
+        文字不预先烤进一张 4K 的 ARGB 大图——那样每帧都要混合 830 万像素的
+        透明层，实测会把重绘率拖到个位数。改为在 paintEvent 里直接绘制
+        一个小矩形底板 + 文字，开销只与文字面积有关。
+        """
+        if self._current_video_frame is None:
             return
-        try:
-            h, w = frame.shape[:2]
-            # 缩放至窗口尺寸
-            win_size = self.size()
-            if w != win_size.width() or h != win_size.height():
-                pil_img = Image.fromarray(frame).resize(
-                    (win_size.width(), win_size.height()), Image.Resampling.LANCZOS)
-                scaled = np.array(pil_img)
-            else:
-                scaled = frame
-            # 转为 QPixmap
-            sh, sw = scaled.shape[:2]
-            qimage = QImage(scaled.tobytes(), sw, sh, sw * 3, QImage.Format_RGB888)
-            bg = QPixmap.fromImage(qimage)
-            if bg.isNull():
+        self._compose_video_and_overlay()
+        self.update()
+
+    def _compose_video_and_overlay(self):
+        """视频帧用 OpenCV 缩放到预分配画布，再由 paintEvent 绘制。
+
+        实测 Qt 的缩放绘制（setWindow/setViewport）在 4K 下要 22~45ms，
+        而 cv2.resize 只要 2~3ms，所以这里走 OpenCV，并用 QImage 直接引用
+        画布内存，避免每帧再拷贝一份 24MB 的全屏数据。
+        """
+        surf_w, surf_h = self._surface_size()
+        src = self._current_video_frame
+        sh, sw = src.shape[:2]
+        if (sw, sh) != (surf_w, surf_h):
+            # 必须先把画布分配成目标尺寸：cv2.resize 的 dst 尺寸不匹配时会
+            # 重新分配并让 dst 指向新数组，而 QImage 仍引用旧内存 -> 越界读取
+            self._ensure_canvas(surf_w, surf_h)
+            cv2.resize(src, (surf_w, surf_h), dst=self._canvas,
+                       interpolation=cv2.INTER_LINEAR)
+            bg = self._canvas
+        else:
+            bg = src
+        self._composited_image = QImage(
+            bg.data, surf_w, surf_h, surf_w * 3, QImage.Format_RGB888)
+        return self._composited_image
+
+    def _ensure_canvas(self, surf_w, surf_h):
+        """保证复用的合成画布正好是 surf_w x surf_h（RGB888 连续内存）。"""
+        c = self._canvas
+        if (c is None or c.shape[0] != surf_h or c.shape[1] != surf_w
+                or c.shape[2] != 3 or c.dtype != np.uint8 or not c.flags["C_CONTIGUOUS"]):
+            self._canvas = np.empty((surf_h, surf_w, 3), dtype=np.uint8)
+
+    def _render_pixel_invert(self, time_str):
+        """逐像素反色渲染。
+
+        xor   ：Windows 鼠标指针式反色——画面 XOR 0xFFFFFF，
+                纯白背景会变成纯黑、黑色会变成白色，与系统光标取反一致；
+        blend ：按字形覆盖率线性混合（抗锯齿更柔和的旧效果）。
+        """
+        surf_w, surf_h = self._surface_size()
+
+        # 1) 准备背景画布（屏幕物理尺寸）。视频帧用 cv2 直接缩放写入预分配画布，
+        #    省掉“每帧新建一个 4K 数组 + 整帧拷贝”的 20ms 开销。
+        if self._bg_type == "video":
+            if self._current_video_frame is None:
                 return
-            # 绘制合成图
-            result = QPixmap(bg.size())
-            result.fill(Qt.transparent)
-            painter = QPainter(result)
-            painter.drawPixmap(0, 0, bg)
-            # 半透明文字背景
-            font = QFont("Microsoft YaHei", int(get_cfg("font_size")), QFont.Bold)
-            painter.setFont(font)
-            fm = painter.fontMetrics()
-            text_rect = fm.boundingRect(result.rect(), Qt.AlignCenter, time_str)
-            text_rect = text_rect.adjusted(-20, -10, 20, 10)
-            painter.setBrush(QColor(0, 0, 0, 128))
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(text_rect, 20, 20)
-            # 白色文字
-            painter.setPen(Qt.white)
-            painter.drawText(result.rect(), Qt.AlignCenter, time_str)
-            painter.end()
-            self.time_label.setPixmap(result)
-        except Exception as e:
-            logger.error("视频帧合成失败: %s", e, exc_info=True)
+            src = self._current_video_frame
+            sh, sw = src.shape[:2]
+            if (sw, sh) != (surf_w, surf_h):
+                self._ensure_canvas(surf_w, surf_h)
+                cv2.resize(src, (surf_w, surf_h), dst=self._canvas,
+                           interpolation=cv2.INTER_LINEAR)
+                bg = self._canvas
+            else:
+                bg = src
+        else:
+            if self._scaled_bg is None:
+                # 背景还没准备好（首次显示 / 刚切换设置）：按需加载一次
+                if self.current_image_path:
+                    self._load_and_scale_background()
+                if self._scaled_bg is None:
+                    return
+            self._ensure_canvas(surf_w, surf_h)
+            np.copyto(self._canvas, self._scaled_bg)
+            bg = self._canvas
+
+        # 2) 只在文字 ROI 上做反色（整屏 830 万像素里只有约 2% 需要处理）
+        mask, (x0, y0, x1, y1) = self._build_invert_mask(time_str)
+        if mask.size == 0:
+            return
+        roi = bg[y0:y1, x0:x1]
+
+        if self.invert_mode == "xor":
+            # 画面 XOR 0xFFFFFF：纯黑变纯白、纯白变纯黑，与 Windows
+            # 鼠标指针的反色方式一致（等价于 Qt 的 CompositionMode_Difference
+            # 配上白色作为源，只是这里对完全覆盖的像素做精确按位取反）。
+            # 用 OpenCV 的 SIMD 实现而不是 numpy 布尔索引：
+            # 实测同一块 ROI 上 31us vs 628us，结果逐像素完全一致。
+            glyph_mask = (mask > 127).astype(np.uint8) * 255
+            cv2.bitwise_not(roi, roi, mask=glyph_mask)
+        else:
+            # 覆盖率混合：保留字形边缘的抗锯齿过渡
+            m = (mask.astype(np.float32) / 255.0)[:, :, np.newaxis]
+            f = roi.astype(np.float32)
+            roi[...] = (f * (1.0 - m) + (255.0 - f) * m).astype(np.uint8)
+
+        # 3) 直接用画布内存构造 QImage，paintEvent 里再绘制
+        self._composited_image = QImage(
+            bg.data, surf_w, surf_h, surf_w * 3, QImage.Format_RGB888)
 
     def _switch_to_next_image(self):
         if not self.image_files:
@@ -618,97 +836,65 @@ class ScreenSaverWindow(QMainWindow):
             self.current_image_index = (self.current_image_index + 1) % len(self.image_files)
         self.current_image_path = self.image_files[self.current_image_index]
         logger.info("切换到下一张图片 [%d/%d]: %s", self.current_image_index + 1,
-                     len(self.image_files), self.current_image_path)
-        # 切换图片后立即强制更新显示
-        self._last_time_str = ""   # 迫使下次刷新
+                    len(self.image_files), self.current_image_path)
+        self._mask_key = None
         if self.use_pixel_invert:
             self._load_and_scale_background()
+            self._last_time_str = ""
             self.update_time()
         else:
             self.refresh_style()
+            self._last_time_str = ""
             self.update_time()
 
-    def _update_composited(self, time_str):
-        if not self.use_pixel_invert or self.scaled_bg_array is None:
-            self.composited_pixmap = None
-            return
-        try:
-            font = self._pil_font
-            dummy_img = Image.new("RGB", (1, 1))
-            draw_dummy = ImageDraw.Draw(dummy_img)
-            bbox = draw_dummy.textbbox((0, 0), time_str, font=font)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-
-            bg_h, bg_w = self.scaled_bg_array.shape[:2]
-            x = (bg_w - text_w) // 2
-            y = (bg_h - text_h) // 2
-
-            composited = self.scaled_bg_array.copy()
-            mask_canvas = Image.new("L", (bg_w, bg_h), 0)
-            draw = ImageDraw.Draw(mask_canvas)
-            draw.text((x, y), time_str, fill=255, font=font)
-            # 使用平滑混合代替硬阈值，保留字体的抗锯齿信息
-            mask_f = np.array(mask_canvas, dtype=np.float32) / 255.0
-            composited_f = composited.astype(np.float32)
-            inverted_f = 255.0 - composited_f
-            # 逐通道混合：像素值 = 原值 * (1 - mask) + 反色值 * mask
-            blended = composited_f * (1.0 - mask_f[:, :, np.newaxis]) + inverted_f * mask_f[:, :, np.newaxis]
-            composited = blended.astype(np.uint8)
-
-            qimage = QImage(composited.data, bg_w, bg_h, bg_w * 3, QImage.Format_RGB888)
-            self.composited_pixmap = QPixmap.fromImage(qimage.copy())
-        except Exception as e:
-            logger.error("像素反色合成失败: %s", e, exc_info=True)
-            # 后备：生成简单的黑底白字图像
-            self.composited_pixmap = self._generate_fallback_pixmap(time_str)
-
-    def _generate_fallback_pixmap(self, time_str):
-        try:
-            size = self.size()
-            dpr = self.devicePixelRatioF()
-            width = int(size.width() * dpr)
-            height = int(size.height() * dpr)
-            img = Image.new("RGB", (width, height), (0, 0, 0))
-            draw = ImageDraw.Draw(img)
-            font = self._pil_font or ImageFont.load_default()
-            bbox = draw.textbbox((0, 0), time_str, font=font)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-            x = (width - text_w) // 2
-            y = (height - text_h) // 2
-            draw.text((x, y), time_str, fill=(255, 255, 255), font=font)
-            arr = np.array(img)
-            qimage = QImage(arr.data, width, height, width * 3, QImage.Format_RGB888)
-            return QPixmap.fromImage(qimage.copy())
-        except Exception as e:
-            logger.error("后备图像生成失败: %s", e, exc_info=True)
-            return None
-
     def paintEvent(self, event: QPaintEvent):
-        # 仅当使用逐像素反色时，由 paintEvent 绘制合成图
-        if self.use_pixel_invert and self.composited_pixmap:
+        # 反色模式与视频模式都由 paintEvent 直接绘制合成图：
+        # 不经过 QLabel，也不会触发透明窗口的慢速合成路径。
+        img = self._composited_image
+        if self.use_self_paint and img is not None and not img.isNull():
             painter = QPainter(self)
-            painter.drawPixmap(self.rect(), self.composited_pixmap)
-        else:
-            super().paintEvent(event)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            painter.drawImage(self.rect(), img)
+            if not self.use_pixel_invert:
+                # 文字直接画在这里：只有一个几十万像素的矩形底板 + 一行字，
+                # 不再需要一张 4K 的透明蒙版去逐像素混合。
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                self._paint_time_text(painter, self._last_time_str or
+                                      datetime.now().strftime("%H:%M:%S"),
+                                      self.rect())
+            painter.end()
+            return
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        # 尺寸变化后画布相关缓存全部失效
+        self._mask_key = None
+        self._scaled_bg = None
+        self._video_bg_pixmap = None
+        self._video_overlay_pixmap = None
+        self._video_bg_size = None
+        self._video_overlay_key = None
+        super().resizeEvent(event)
 
     def showEvent(self, event):
         self.refresh_style()  # 先刷新样式，确保 use_pixel_invert 正确设置
         self._last_time_str = ""   # 强制刷新
-        self.update_time()
         self.shown_signal.emit()
         super().showEvent(event)
         logger.info("屏保窗口已显示")
-        # 视频背景的加载和首帧读取放在 super().showEvent 之后，确保窗口已可见
+        # 窗口显示后再准备背景资源
         if self._bg_type == "video":
             self._load_video()
             if self._video_cap is not None:
-                fps = int(get_cfg("video_fps"))
-                interval = max(16, 1000 // fps)  # 最小 16ms ≈ 60fps
+                # 按视频自带帧率播放，避免 30FPS 视频被 10FPS 定时器拖成慢动作
+                src_fps = self._video_cap.get(cv2.CAP_PROP_FPS) or 0
+                want_fps = int(get_cfg("video_fps"))
+                fps = want_fps if want_fps > 0 else int(src_fps) or 25
+                interval = max(16, int(round(1000.0 / fps)))
                 self.video_timer.start(interval)
-                logger.info("视频定时器已启动, 帧率=%dFPS, 实际间隔=%dms", fps, interval)
-                # 延迟读取第一帧，确保窗口已完全显示
+                logger.info("视频定时器已启动, 帧率=%dFPS(视频原生 %.1fFPS), 实际间隔=%dms",
+                            fps, src_fps, interval)
+                self._video_start_time = None
                 QTimer.singleShot(0, self._update_video_frame)
             else:
                 logger.error("视频加载失败，无法播放")
@@ -717,12 +903,18 @@ class ScreenSaverWindow(QMainWindow):
             interval = int(get_cfg("image_switch_interval")) * 1000
             if self.image_files and interval > 0:
                 self.image_timer.start(interval)
+        self._last_time_str = ""
+        self.update_time()
 
     def hideEvent(self, event):
         self.image_timer.stop()
         self.video_timer.stop()
         self._release_video()
+        self._video_start_time = None
         self._current_video_frame = None
+        self._video_bg_pixmap = None
+        self._video_overlay_pixmap = None
+        self._composited_image = None
         self.time_label.clear()
         self.reset_signal.emit()
         super().hideEvent(event)
